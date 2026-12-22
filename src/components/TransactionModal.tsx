@@ -6,6 +6,7 @@ import {
   Transaction,
   UserProfile,
 } from '../types/budget';
+import { findCategory, getCategoryOptions } from '../utils/categories';
 import { getTodayISO } from '../utils/format';
 import { getIncomeCategories } from '../utils/storage';
 
@@ -57,20 +58,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setProfileId(editingTransaction.profileId);
       setAmountRaw(editingTransaction.amount.toFixed(2).replace('.', ','));
       setDate(editingTransaction.date);
-      if (editingTransaction.type === 'income') {
-        const incomeList = getIncomeCategories(categories);
-        setCategory(
-          incomeList.includes(editingTransaction.category)
-            ? editingTransaction.category
-            : incomeList[0] ?? ''
-        );
-      } else {
-        setCategory(
-          categories.expense.includes(editingTransaction.category)
-            ? editingTransaction.category
-            : categories.expense[0] ?? ''
-        );
-      }
+      setCategory(editingTransaction.category);
       setNote(editingTransaction.note);
     } else {
       setType('expense');
@@ -85,27 +73,39 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
 
   if (!isOpen) return null;
 
-  const availableCategories: string[] =
-    type === 'expense' ? categories.expense : getIncomeCategories(categories);
+  const listFor = (t: EntryType): string[] =>
+    t === 'expense' ? categories.expense : getIncomeCategories(categories);
+
+  // Kategorie der bearbeiteten Buchung, auch wenn sie nicht mehr gelistet ist
+  const originalCategoryFor = (t: EntryType): string | undefined =>
+    editingTransaction?.type === t ? editingTransaction.category : undefined;
+
+  const availableCategories = getCategoryOptions(
+    listFor(type),
+    originalCategoryFor(type)
+  );
+
+  const categoryAfterSwitch = (nextType: EntryType): string => {
+    const original = originalCategoryFor(nextType);
+    if (original) return original;
+    const list = listFor(nextType);
+    return list.includes(category) ? category : list[0] ?? '';
+  };
 
   const handleTypeChange = (nextType: EntryType) => {
+    if (nextType === type) return;
     setType(nextType);
     setShowNewCat(false);
     setNewCatName('');
-    const list: string[] =
-      nextType === 'expense'
-        ? categories.expense
-        : getIncomeCategories(categories);
-    if (!list.includes(category)) {
-      setCategory(list[0] ?? '');
-    }
+    setCategory(categoryAfterSwitch(nextType));
   };
 
   const handleAddNewCategory = () => {
     const trimmed = newCatName.trim();
     if (!trimmed) return;
     onAddCategory(type, trimmed);
-    setCategory(trimmed);
+    // Vorhandene Schreibweise verwenden, statt eine Variante anzulegen
+    setCategory(findCategory(availableCategories, trimmed) ?? trimmed);
     setNewCatName('');
     setShowNewCat(false);
   };
@@ -136,11 +136,11 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       return;
     }
 
+    // Abweichend nur, wenn „+“ eine als Ausgabe gewählte Buchung zur Einnahme macht
     const finalCategory =
-      effectiveType === 'income' &&
-      !getIncomeCategories(categories).includes(category.trim())
-        ? getIncomeCategories(categories)[0] ?? category.trim()
-        : category.trim();
+      effectiveType === type
+        ? category.trim()
+        : categoryAfterSwitch(effectiveType);
 
     onSave(
       {
@@ -270,17 +270,15 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                 <label className="block text-xs font-medium text-[#6E6056]">
                   Kategorie
                 </label>
-                {type === 'expense' && (
-                  <button
-                    type="button"
-                    onClick={() => setShowNewCat((prev) => !prev)}
-                    className="text-xs text-[#6E6056] hover:text-[#3D322C] underline underline-offset-2"
-                  >
-                    {showNewCat ? 'Abbrechen' : '+ Neu'}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setShowNewCat((prev) => !prev)}
+                  className="text-xs text-[#6E6056] hover:text-[#3D322C] underline underline-offset-2"
+                >
+                  {showNewCat ? 'Abbrechen' : '+ Neu'}
+                </button>
               </div>
-              {showNewCat && type === 'expense' ? (
+              {showNewCat ? (
                 <div className="flex gap-1.5">
                   <input
                     type="text"

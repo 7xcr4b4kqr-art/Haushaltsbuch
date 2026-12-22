@@ -14,12 +14,18 @@ import {
   Plus,
   Repeat,
   Search,
+  Tags,
   Upload,
   Users,
   X,
 } from 'lucide-react';
 import { AnnualOverview } from './components/AnnualOverview';
 import { BackupAndProfiles } from './components/BackupAndProfiles';
+import { CategoryManager } from './components/CategoryManager';
+import {
+  FolderBackupPanel,
+  OverwriteBackupDialog,
+} from './components/FolderBackup';
 import { MonthlyDashboard } from './components/MonthlyDashboard';
 import { ProfileAvatar } from './components/ProfileAvatar';
 import { ProfileSelectorScreen } from './components/ProfileSelectorScreen';
@@ -40,9 +46,26 @@ import {
   ViewMode,
 } from './types/budget';
 import {
+  AutoBackupStatus,
+  BackupConflict,
+  BackupResult,
+  backupToFolder,
+  createTabGuard,
+  isAutoBackupEnabled,
+  markLocalDataDetached,
+  noteLoadedFile,
+  setAutoBackupEnabled,
+  statusFromResult,
+} from './utils/autoBackup';
+import {
   computeAnnualOverview,
   computeMonthlySummary,
 } from './utils/calculations';
+import {
+  addCategory,
+  removeCategory,
+  renameCategory,
+} from './utils/categories';
 import {
   createId,
   formatDateTimeDE,
@@ -57,19 +80,21 @@ import {
   PCLOUD_FILENAME,
   clearStoredDirectoryHandle,
   connectPcloudDirectory,
+  fingerprintFile,
   getStoredDirectoryHandle,
   isFileSystemAccessSupported,
   loadDatabaseFromDirectory,
-  saveDatabaseToDirectory,
   triggerClassicJsonDownload,
+  verifyDirectoryPermission,
 } from './utils/pcloudSync';
 import {
-  FIXED_INCOME_CATEGORIES,
   buildSampleDatabase,
   createInitialDatabase,
   createPersistScheduler,
+  getActiveStorageBackend,
   initStorage,
   prepareDatabaseForSave,
+  readStoredUpdatedAt,
   requestPersistentStorage,
   saveDatabaseVerified,
   validateAndNormalizeDatabase,
@@ -78,6 +103,9 @@ import {
 const IMPORT_NOT_PERSISTED_MESSAGE =
   'Der Import konnte nicht im Browser gespeichert werden (Speicher voll oder privater Modus). Ihre bisherigen Daten sind unverändert.';
 
+/** Automatische Sicherung: Wartezeit nach der letzten Änderung. */
+const AUTO_BACKUP_DELAY_MS = 4000;
+
 export default function App() {
   // Platzhalter bis das asynchrone Laden abgeschlossen ist (wird nicht angezeigt)
   const [db, setDb] = useState<BudgetDatabase>(() => createInitialDatabase());
@@ -85,9 +113,11 @@ export default function App() {
   const [saveFailed, setSaveFailed] = useState<boolean>(false);
   // Stand, der bereits gespeichert ist bzw. gerade geladen wurde (kein Autosave nötig)
   const skipAutosaveRef = useRef<BudgetDatabase | null>(null);
+  const [tabGuard] = useState(createTabGuard);
   const [persistScheduler] = useState(() =>
     createPersistScheduler({
       delayMs: 400,
+      write: tabGuard.persist,
       onSuccess: () => {
         setSaveFailed(false);
         requestPersistentStorage();
@@ -125,6 +155,57 @@ export default function App() {
   const [pcloudDirHandle, setPcloudDirHandle] =
     useState<FileSystemDirectoryHandle | null>(null);
 
+  // Automatische Sicherung in den verknüpften Ordner
+  const [autoBackupEnabled, setAutoBackupEnabledState] =
+    useState<boolean>(isAutoBackupEnabled);
+  const [backupStatus, setBackupStatus] = useState<AutoBackupStatus>({
+    kind: 'off',
+  });
+  const [overwriteRequest, setOverwriteRequest] = useState<{
+    conflict: BackupConflict;
+    notice: string | null;
+  } | null>(null);
+  const [overwriteBusy, setOverwriteBusy] = useState<boolean>(false);
+  // Aktuelle Werte für entprellte Abläufe, die über Renderings hinweg laufen
+  const dbRef = useRef<BudgetDatabase>(db);
+  dbRef.current = db;
+  const dirHandleRef = useRef<FileSystemDirectoryHandle | null>(null);
+  dirHandleRef.current = pcloudDirHandle;
+  const lastSeenDbRef = useRef<BudgetDatabase | null>(null);
+
+  const [folderScheduler] = useState(() =>
+    createPersistScheduler({
+      delayMs: AUTO_BACKUP_DELAY_MS,
+      write: async (snapshot) => {
+        const handle = dirHandleRef.current;
+        if (!handle || !isAutoBackupEnabled()) return;
+        // Erst lokal speichern: dabei fällt auf, wenn ein anderer Tab neuer ist
+        await persistScheduler.flush();
+        if (getActiveStorageBackend() !== 'indexeddb') {
+          throw new Error(
+            'Der Browser-Speicher ist nur eingeschränkt verfügbar. Bitte „Daten sichern“ nutzen.'
+          );
+        }
+        await tabGuard.persistIfMissing(snapshot);
+        const result = await backupToFolder({
+          handle,
+          db: snapshot,
+          automatic: true,
+          isOtherTabNewer: tabGuard.isOtherTabNewer,
+        });
+        if (dirHandleRef.current !== handle || !isAutoBackupEnabled()) return;
+        // Inzwischen weitergearbeitet: der nächste Lauf ist schon vorgemerkt
+        if (result.status === 'saved' && dbRef.current !== snapshot) return;
+        setBackupStatus(statusFromResult(result));
+      },
+      onError: (err) =>
+        setBackupStatus({
+          kind: 'error',
+          message: err instanceof Error ? err.message : 'Unbekannter Fehler.',
+        }),
+    })
+  );
+
   // Sidebar pCloud export/import state
   const sidebarFileInputRef = useRef<HTMLInputElement>(null);
   const [sidebarExportMessage, setSidebarExportMessage] = useState<string | null>(
@@ -133,6 +214,7 @@ export default function App() {
   const [sidebarImportPending, setSidebarImportPending] = useState<{
     db: BudgetDatabase;
     fileName: string;
+    fileHash?: string;
   } | null>(null);
   const [sidebarImportError, setSidebarImportError] = useState<string | null>(
     null
@@ -149,17 +231,24 @@ export default function App() {
   // Asynchrones Laden beim Start; Autosave wird erst danach freigegeben
   useEffect(() => {
     let cancelled = false;
-    void initStorage().then((result) => {
+    void initStorage().then(async (result) => {
+      const stored = await readStoredUpdatedAt().catch(() => undefined);
       if (cancelled) return;
-      skipAutosaveRef.current = result.db;
+      tabGuard.adopt(result.db.updatedAt);
+      // Kein gespeicherter Bestand (z. B. Browserdaten gelöscht): Eine frühere
+      // Sicherung darf dann nicht ungefragt ersetzt werden
+      if (stored === undefined) markLocalDataDetached();
+      // Einmalig ergänzte Kategorien sollen dauerhaft gespeichert werden
+      skipAutosaveRef.current = result.needsSave ? null : result.db;
       setDb(result.db);
       persistScheduler.enable();
+      folderScheduler.enable();
       setStorageReady(true);
     });
     return () => {
       cancelled = true;
     };
-  }, [persistScheduler]);
+  }, [persistScheduler, folderScheduler, tabGuard]);
 
   // Autosave: entprellt und seriell, niemals vor Abschluss des Ladens
   useEffect(() => {
@@ -168,15 +257,39 @@ export default function App() {
     persistScheduler.schedule(db);
   }, [db, storageReady, persistScheduler]);
 
+  // Automatische Sicherung: Änderungen entprellt, sonst (Start, Ordnerwechsel,
+  // Einschalten, geladene Datei) sofort prüfen
+  useEffect(() => {
+    if (!storageReady) return;
+    const edited =
+      lastSeenDbRef.current !== db && db !== skipAutosaveRef.current;
+    lastSeenDbRef.current = db;
+    if (!pcloudDirHandle || !autoBackupEnabled) {
+      folderScheduler.discardPending();
+      setBackupStatus({ kind: 'off' });
+      return;
+    }
+    setBackupStatus({ kind: 'pending' });
+    folderScheduler.schedule(db);
+    if (!edited) void folderScheduler.flush();
+  }, [db, storageReady, pcloudDirHandle, autoBackupEnabled, folderScheduler]);
+
   // iOS beendet Tabs abrupt: beim Verlassen sofort speichern
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
         void persistScheduler.flush();
+        void folderScheduler.flush();
+      } else if (dirHandleRef.current && isAutoBackupEnabled()) {
+        // Zurück im Tab: Datei könnte inzwischen auf einem anderen Gerät
+        // geändert worden sein
+        folderScheduler.schedule(dbRef.current);
+        void folderScheduler.flush();
       }
     };
     const handlePageHide = () => {
       void persistScheduler.flush();
+      void folderScheduler.flush();
     };
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('pagehide', handlePageHide);
@@ -184,7 +297,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('pagehide', handlePageHide);
     };
-  }, [persistScheduler]);
+  }, [persistScheduler, folderScheduler]);
 
   const commitDb = (updater: (prev: BudgetDatabase) => BudgetDatabase) => {
     setDb((prev) => {
@@ -196,14 +309,29 @@ export default function App() {
   /**
    * Neuen Gesamtbestand erst ins aktive Backend schreiben und per Rücklesen
    * prüfen; nur dann den App-State ersetzen. null = nicht gespeichert.
+   * fileHash: Fingerabdruck der Sicherungsdatei, aus der der Bestand stammt.
    */
   const persistReplacement = async (
-    nextDb: BudgetDatabase
+    nextDb: BudgetDatabase,
+    fileHash?: string
   ): Promise<BudgetDatabase | null> => {
-    const { db: saved, persisted } = await persistScheduler.runExclusive(() =>
-      saveDatabaseVerified(nextDb)
+    const { db: saved, persisted } = await persistScheduler.runExclusive(
+      async () => {
+        // Baut der neue Bestand auf dem dieses Tabs auf (CSV-Import), darf ein
+        // neuerer Stand eines anderen Tabs nicht unbemerkt verloren gehen
+        if (
+          !fileHash &&
+          (await tabGuard.isOtherTabNewer().catch(() => false))
+        ) {
+          markLocalDataDetached();
+        }
+        const result = await saveDatabaseVerified(nextDb);
+        if (result.persisted) tabGuard.adopt(result.db.updatedAt);
+        return result;
+      }
     );
     if (!persisted) return null;
+    if (fileHash) await noteLoadedFile(fileHash).catch(() => undefined);
     // Während des Imports entstandene Autosaves basieren auf dem alten Stand
     persistScheduler.discardPending();
     skipAutosaveRef.current = saved;
@@ -278,6 +406,111 @@ export default function App() {
     setPcloudDirHandle(null);
   };
 
+  const showBackupResult = (result: BackupResult) => {
+    if (isAutoBackupEnabled()) setBackupStatus(statusFromResult(result));
+  };
+
+  /** Bewusstes Sichern nach einem Klick; bei Konflikt mit Rückfrage. */
+  const saveToFolder = async (
+    handle: FileSystemDirectoryHandle,
+    snapshot: BudgetDatabase,
+    askOnConflict: boolean
+  ): Promise<DirectSaveResult> => {
+    const granted = await verifyDirectoryPermission(handle, 'readwrite').catch(
+      () => false
+    );
+    if (!granted) return { status: 'permission-denied' };
+    await persistScheduler.flush();
+    const result = await backupToFolder({
+      handle,
+      db: snapshot,
+      automatic: false,
+      isOtherTabNewer: tabGuard.isOtherTabNewer,
+    });
+    showBackupResult(result);
+    switch (result.status) {
+      case 'saved':
+      case 'permission-denied':
+      case 'error':
+        return result;
+      case 'conflict':
+        if (askOnConflict) {
+          setOverwriteRequest({ conflict: result.conflict, notice: null });
+        }
+        return { status: 'conflict' };
+      default:
+        return {
+          status: 'error',
+          message:
+            'Der Ordner ist nicht mehr verknüpft. Bitte die Seite neu laden.',
+        };
+    }
+  };
+
+  const handleConfirmOverwrite = async () => {
+    if (!overwriteRequest || !pcloudDirHandle) return;
+    const { conflict } = overwriteRequest;
+    const fail = (notice: string) => setOverwriteRequest({ conflict, notice });
+    setOverwriteBusy(true);
+    try {
+      const granted = await verifyDirectoryPermission(
+        pcloudDirHandle,
+        'readwrite'
+      ).catch(() => false);
+      if (!granted) {
+        fail('Schreibzugriff auf den verknüpften Ordner verweigert.');
+        return;
+      }
+      // Dieser Stand gilt jetzt auch gegenüber anderen offenen Tabs
+      await persistScheduler.runExclusive(() => tabGuard.persist(db));
+      const result = await backupToFolder({
+        handle: pcloudDirHandle,
+        db,
+        automatic: false,
+        overwrite: { fileHash: conflict.fileHash },
+        isOtherTabNewer: tabGuard.isOtherTabNewer,
+      });
+      showBackupResult(result);
+      if (result.status === 'saved') {
+        setOverwriteRequest(null);
+      } else if (result.status === 'conflict') {
+        setOverwriteRequest({
+          conflict: result.conflict,
+          notice:
+            'Die Datei hat sich inzwischen geändert. Bitte prüfen Sie die Angaben erneut.',
+        });
+      } else {
+        fail(
+          result.status === 'error'
+            ? result.message
+            : 'Der verknüpfte Ordner ist nicht mehr verfügbar.'
+        );
+      }
+    } catch {
+      fail(
+        'Der Stand konnte nicht im Browser gespeichert werden. Die Datei ist unverändert.'
+      );
+    } finally {
+      setOverwriteBusy(false);
+    }
+  };
+
+  const handleToggleAutoBackup = (enabled: boolean) => {
+    setAutoBackupEnabled(enabled);
+    setAutoBackupEnabledState(enabled);
+  };
+
+  const handleGrantFolderAccess = async () => {
+    if (!pcloudDirHandle) return;
+    const granted = await verifyDirectoryPermission(
+      pcloudDirHandle,
+      'readwrite'
+    ).catch(() => false);
+    if (!granted) return;
+    folderScheduler.schedule(dbRef.current);
+    await folderScheduler.flush();
+  };
+
   // Save directly to remembered pCloud folder (or pick folder once, or download fallback)
   const handleDirectSaveToPcloud = async (): Promise<
     DirectSaveResult | { status: 'downloaded' }
@@ -298,7 +531,7 @@ export default function App() {
     }
 
     if (targetHandle) {
-      return await saveDatabaseToDirectory(targetHandle, db);
+      return await saveToFolder(targetHandle, db, true);
     }
 
     triggerClassicJsonDownload(db);
@@ -338,6 +571,7 @@ export default function App() {
         setSidebarImportPending({
           db: res.db,
           fileName: `${res.folderName}/${res.fileName}`,
+          fileHash: res.fileHash,
         });
         return;
       }
@@ -381,7 +615,11 @@ export default function App() {
         );
         return;
       }
-      setSidebarImportPending({ db: validated, fileName: file.name });
+      setSidebarImportPending({
+        db: validated,
+        fileName: file.name,
+        fileHash: await fingerprintFile(file),
+      });
     } catch {
       setSidebarImportError('Die JSON-Datei konnte nicht gelesen werden.');
     } finally {
@@ -471,46 +709,26 @@ export default function App() {
   };
 
   const handleAddCategory = (type: EntryType, name: string) => {
-    if (type === 'income') return;
-    const trimmed = name.trim();
-    if (!trimmed) return;
-    if (
-      FIXED_INCOME_CATEGORIES.some(
-        (c) => c.toLowerCase() === trimmed.toLowerCase()
-      )
-    ) {
-      return;
-    }
-    commitDb((prev) => {
-      const existing = prev.categories[type];
-      if (existing.some((c) => c.toLowerCase() === trimmed.toLowerCase())) {
-        return prev;
-      }
-      return {
-        ...prev,
-        categories: {
-          ...prev.categories,
-          [type]: [...existing, trimmed],
-        },
-      };
-    });
+    commitDb((prev) => addCategory(prev, type, name));
   };
 
-  const handleRemoveCategory = (type: EntryType, name: string) => {
-    if (type === 'income') return;
-    commitDb((prev) => ({
-      ...prev,
-      categories: {
-        ...prev.categories,
-        [type]: prev.categories[type].filter((c) => c !== name),
-      },
-    }));
+  const handleRenameCategory = (type: EntryType, from: string, to: string) => {
+    commitDb((prev) => renameCategory(prev, type, from, to));
+  };
+
+  const handleRemoveCategory = (
+    type: EntryType,
+    name: string,
+    moveTo?: string
+  ) => {
+    commitDb((prev) => removeCategory(prev, type, name, moveTo));
   };
 
   const handleImportDatabase = async (
-    nextDb: BudgetDatabase
+    nextDb: BudgetDatabase,
+    fileHash?: string
   ): Promise<boolean> => {
-    const saved = await persistReplacement(nextDb);
+    const saved = await persistReplacement(nextDb, fileHash);
     return saved !== null;
   };
 
@@ -530,7 +748,7 @@ export default function App() {
     if (!pcloudDirHandle) {
       return { status: 'local-only' };
     }
-    const res = await saveDatabaseToDirectory(pcloudDirHandle, saved);
+    const res = await saveToFolder(pcloudDirHandle, saved, false);
     if (res.status === 'saved') {
       return { status: 'synced', folderName: res.folderName };
     }
@@ -540,6 +758,12 @@ export default function App() {
         message: 'Schreibberechtigung für den verknüpften Ordner wurde verweigert.',
       };
     }
+    if (res.status === 'conflict') {
+      return {
+        status: 'sync-failed',
+        message: 'Dort liegt ein anderer Stand, der nicht ungefragt ersetzt wird.',
+      };
+    }
     if (res.status === 'error') {
       return { status: 'sync-failed', message: res.message };
     }
@@ -547,10 +771,12 @@ export default function App() {
   };
 
   const handleLoadSampleData = () => {
+    markLocalDataDetached();
     commitDb((prev) => buildSampleDatabase(prev.profiles));
   };
 
   const handleResetDatabase = () => {
+    markLocalDataDetached();
     commitDb(() => createInitialDatabase());
   };
 
@@ -618,6 +844,126 @@ export default function App() {
     </div>
   ) : null;
 
+  const folderDialogs = (
+    <>
+      {/* Confirmation Modal for Sidebar JSON Import */}
+      {sidebarImportPending && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#2A221D]/45 backdrop-blur-[1px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="import-confirm-title"
+        >
+          <div className="w-full max-w-md bg-[#FCFBF8] border border-[#E5DFD3] rounded-2xl shadow-xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#EAE4D7]">
+              <h2
+                id="import-confirm-title"
+                className="font-display text-base font-semibold text-[#3D322C]"
+              >
+                Daten laden
+              </h2>
+              <button
+                type="button"
+                onClick={() => setSidebarImportPending(null)}
+                className="p-1.5 rounded-lg text-[#8C7D72] hover:text-[#3D322C] hover:bg-[#EFEAE0]"
+                aria-label="Dialog schließen"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4">
+              <p className="text-sm text-[#6E6056]">
+                Möchten Sie den lokalen Browser-Stand durch diese Datei ersetzen?
+              </p>
+              <div className="p-4 bg-[#F5F2EB] border border-[#E5DFD3] rounded-xl text-xs text-[#4A3B32] space-y-1.5 tabular-nums">
+                <div className="font-semibold text-[#3D322C]">
+                  {sidebarImportPending.fileName}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <span className="text-[#6E6056]">Profile:</span>
+                  {sidebarImportPending.db.profiles.map((p) => (
+                    <span
+                      key={p.id}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#FCFBF8] border border-[#E5DFD3] text-[#3D322C] font-medium"
+                    >
+                      <ProfileAvatar profile={p} size="xs" />
+                      <span>{p.name}</span>
+                    </span>
+                  ))}
+                </div>
+                <div>
+                  Umfang: {sidebarImportPending.db.transactions.length}{' '}
+                  Buchungen · {sidebarImportPending.db.recurringItems.length}{' '}
+                  Fixposten
+                </div>
+                <div>
+                  Stand: {formatDateTimeDE(sidebarImportPending.db.updatedAt)}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setSidebarImportPending(null)}
+                  className="px-4 py-2 text-sm font-medium text-[#6E6056] hover:text-[#3D322C] rounded-xl hover:bg-[#EFEAE0] transition-colors"
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pending = sidebarImportPending;
+                    setSidebarImportPending(null);
+                    void handleImportDatabase(pending.db, pending.fileHash).then((ok) => {
+                      if (ok) {
+                        setMobileMenuOpen(false);
+                      } else {
+                        setSidebarImportError(IMPORT_NOT_PERSISTED_MESSAGE);
+                      }
+                    });
+                  }}
+                  className="px-4 py-2 text-sm font-medium text-[#FCFBF8] bg-[#3D322C] rounded-xl hover:bg-[#2E2520] transition-colors"
+                >
+                  Datenbestand übernehmen
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {overwriteRequest && !sidebarImportPending && (
+        <OverwriteBackupDialog
+          conflict={overwriteRequest.conflict}
+          notice={overwriteRequest.notice}
+          db={db}
+          busy={overwriteBusy}
+          onCancel={() => setOverwriteRequest(null)}
+          onLoadFile={() => {
+            setOverwriteRequest(null);
+            void handleSidebarLoadClick();
+          }}
+          onOverwrite={() => void handleConfirmOverwrite()}
+        />
+      )}
+    </>
+  );
+
+  const renderFolderBackupPanel = (error: string | null) =>
+    pcloudDirHandle && isFileSystemAccessSupported() ? (
+      <FolderBackupPanel
+        status={backupStatus}
+        enabled={autoBackupEnabled}
+        error={error}
+        onToggle={handleToggleAutoBackup}
+        onGrantAccess={() => void handleGrantFolderAccess()}
+        onLoadFile={() => void handleSidebarLoadClick()}
+        onOverwrite={(conflict) =>
+          setOverwriteRequest({ conflict, notice: null })
+        }
+      />
+    ) : null;
+
   // Bis das Laden abgeschlossen ist: schlichter Ladehinweis
   if (!storageReady) {
     return (
@@ -637,6 +983,7 @@ export default function App() {
       <ProfileSelectorScreen
         db={db}
         pcloudFolderName={pcloudDirHandle?.name ?? null}
+        folderBackupPanel={renderFolderBackupPanel(sidebarImportError)}
         onSelectScope={handleSelectScope}
         onImportDatabase={handleImportDatabase}
         onImportMoneyControl={handleImportMoneyControl}
@@ -647,6 +994,7 @@ export default function App() {
         onDirectSave={handleDirectSaveToPcloud}
         onDirectLoad={handleDirectLoadFromPcloud}
       />
+      {folderDialogs}
       </>
     );
   }
@@ -666,6 +1014,7 @@ export default function App() {
     recurring: 'Fixkosten & Einnahmen',
     annual: 'Jahresabschluss',
     search: 'Suche & Auswertung',
+    categories: 'Kategorien',
     backup: 'Sicherung & Einstellungen',
   };
 
@@ -678,6 +1027,7 @@ export default function App() {
     { id: 'recurring', label: 'Fixkosten & Einnahmen', icon: Repeat },
     { id: 'annual', label: 'Jahresabschluss', icon: BarChart3 },
     { id: 'search', label: 'Suche & Auswertung', icon: Search },
+    { id: 'categories', label: 'Kategorien', icon: Tags },
     { id: 'backup', label: 'Sicherung & Einstellungen', icon: HardDriveDownload },
   ];
 
@@ -905,8 +1255,9 @@ export default function App() {
         </div>
 
         {/* Sidebar Footer */}
-        <div className="p-4 border-t border-[#EAE4D7] text-[11px] text-[#8C7D72] tabular-nums">
-          <span>Stand {formatDateTimeDE(db.updatedAt)}</span>
+        <div className="p-4 border-t border-[#EAE4D7] text-[11px] text-[#8C7D72] tabular-nums space-y-3">
+          {renderFolderBackupPanel(null)}
+          <span className="block">Stand {formatDateTimeDE(db.updatedAt)}</span>
         </div>
       </aside>
 
@@ -1105,18 +1456,27 @@ export default function App() {
             />
           )}
 
+          {viewMode === 'categories' && (
+            <CategoryManager
+              db={db}
+              onAddCategory={handleAddCategory}
+              onRenameCategory={handleRenameCategory}
+              onRemoveCategory={handleRemoveCategory}
+            />
+          )}
+
           {viewMode === 'backup' && (
             <BackupAndProfiles
               db={db}
               pcloudFolderName={pcloudDirHandle?.name ?? null}
+              folderBackupPanel={renderFolderBackupPanel(null)}
               onConnectFolder={handleConnectPcloudFolder}
               onDisconnectFolder={handleDisconnectPcloudFolder}
               onDirectSave={handleDirectSaveToPcloud}
               onDirectLoad={handleDirectLoadFromPcloud}
               onUpdateProfileName={handleUpdateProfileName}
               onUpdateProfileAvatar={handleUpdateProfileAvatar}
-              onAddCategory={handleAddCategory}
-              onRemoveCategory={handleRemoveCategory}
+              onOpenCategories={() => setViewMode('categories')}
               onImportDatabase={handleImportDatabase}
               onLoadSampleData={handleLoadSampleData}
               onResetDatabase={handleResetDatabase}
@@ -1142,91 +1502,7 @@ export default function App() {
         onAddCategory={handleAddCategory}
       />
 
-      {/* Confirmation Modal for Sidebar JSON Import */}
-      {sidebarImportPending && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#2A221D]/45 backdrop-blur-[1px] p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="import-confirm-title"
-        >
-          <div className="w-full max-w-md bg-[#FCFBF8] border border-[#E5DFD3] rounded-2xl shadow-xl overflow-hidden">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#EAE4D7]">
-              <h2
-                id="import-confirm-title"
-                className="font-display text-base font-semibold text-[#3D322C]"
-              >
-                Daten laden
-              </h2>
-              <button
-                type="button"
-                onClick={() => setSidebarImportPending(null)}
-                className="p-1.5 rounded-lg text-[#8C7D72] hover:text-[#3D322C] hover:bg-[#EFEAE0]"
-                aria-label="Dialog schließen"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-6 space-y-4">
-              <p className="text-sm text-[#6E6056]">
-                Möchten Sie den lokalen Browser-Stand durch diese Datei ersetzen?
-              </p>
-              <div className="p-4 bg-[#F5F2EB] border border-[#E5DFD3] rounded-xl text-xs text-[#4A3B32] space-y-1.5 tabular-nums">
-                <div className="font-semibold text-[#3D322C]">
-                  {sidebarImportPending.fileName}
-                </div>
-                <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  <span className="text-[#6E6056]">Profile:</span>
-                  {sidebarImportPending.db.profiles.map((p) => (
-                    <span
-                      key={p.id}
-                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#FCFBF8] border border-[#E5DFD3] text-[#3D322C] font-medium"
-                    >
-                      <ProfileAvatar profile={p} size="xs" />
-                      <span>{p.name}</span>
-                    </span>
-                  ))}
-                </div>
-                <div>
-                  Umfang: {sidebarImportPending.db.transactions.length}{' '}
-                  Buchungen · {sidebarImportPending.db.recurringItems.length}{' '}
-                  Fixposten
-                </div>
-                <div>
-                  Stand: {formatDateTimeDE(sidebarImportPending.db.updatedAt)}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setSidebarImportPending(null)}
-                  className="px-4 py-2 text-sm font-medium text-[#6E6056] hover:text-[#3D322C] rounded-xl hover:bg-[#EFEAE0] transition-colors"
-                >
-                  Abbrechen
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const pending = sidebarImportPending;
-                    setSidebarImportPending(null);
-                    void handleImportDatabase(pending.db).then((ok) => {
-                      if (ok) {
-                        setMobileMenuOpen(false);
-                      } else {
-                        setSidebarImportError(IMPORT_NOT_PERSISTED_MESSAGE);
-                      }
-                    });
-                  }}
-                  className="px-4 py-2 text-sm font-medium text-[#FCFBF8] bg-[#3D322C] rounded-xl hover:bg-[#2E2520] transition-colors"
-                >
-                  Datenbestand übernehmen
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {folderDialogs}
       {saveWarning}
     </div>
   );

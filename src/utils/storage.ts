@@ -5,6 +5,14 @@ import {
   UserProfile,
 } from '../types/budget';
 import { computeAnnualOverview, computeMonthlySummary } from './calculations';
+import {
+  CURRENT_CATEGORY_SEED,
+  PROTECTED_CATEGORY,
+  SEED_1_EXPENSE_CATEGORIES,
+  appendCategories,
+  normalizeCategoryList,
+  readCategorySeed,
+} from './categories';
 import { createId, getCurrentYearMonth, toYearMonth } from './format';
 import {
   IDB_KEY_AVATARS,
@@ -23,21 +31,6 @@ export const DEFAULT_PROFILES: ReadonlyArray<UserProfile> = [
   { id: 'profil_2', name: 'Profil 2' },
 ];
 
-export const FIXED_EXPENSE_CATEGORIES = [
-  'Essen/Trinken',
-  'Urlaub',
-  'Freizeit',
-] as const;
-
-export const FIXED_REQUIRED_CATEGORIES = FIXED_EXPENSE_CATEGORIES;
-
-export const FIXED_INCOME_CATEGORIES = [
-  'Einnahmen',
-  'Erstattungen',
-  'Dividenden',
-  'Aktiengewinne',
-] as const;
-
 export const DEFAULT_CATEGORIES = {
   expense: [
     'Essen/Trinken',
@@ -51,64 +44,59 @@ export const DEFAULT_CATEGORIES = {
     'Abonnements',
     'Gesundheit',
     'Kleidung',
-    'Sonstiges',
+    'Geschenke',
+    'Arbeit',
+    'Drogerie',
+    'Friseur',
+    'Katze',
+    'Garten',
+    PROTECTED_CATEGORY,
   ],
-  income: [...FIXED_INCOME_CATEGORIES],
+  income: [
+    'Einnahmen',
+    'Erstattungen',
+    'Dividenden',
+    'Aktiengewinne',
+    PROTECTED_CATEGORY,
+  ],
 };
 
-function normalizeCategoryName(name: string): string {
-  return name.trim() === 'Restaurant' ? 'Essen/Trinken' : name.trim();
+/**
+ * Umbenennung aus einer frühen App-Version. Gilt nur für Bestände ohne
+ * categorySeed; danach ist „Restaurant“ eine Kategorie wie jede andere.
+ */
+const LEGACY_RENAMED_CATEGORY = { from: 'Restaurant', to: 'Essen/Trinken' };
+
+function normalizeEntryCategory(name: string, isLegacy: boolean): string {
+  const trimmed = name.trim();
+  if (isLegacy && trimmed === LEGACY_RENAMED_CATEGORY.from) {
+    return LEGACY_RENAMED_CATEGORY.to;
+  }
+  return trimmed || PROTECTED_CATEGORY;
 }
 
-function ensureExpenseCategories(list: string[]): string[] {
-  // Keeps the stored order; required fixed categories are appended if missing.
-  const result: string[] = [];
-  const lowerSet = new Set<string>();
-  const incomeLowerSet = new Set(
-    FIXED_INCOME_CATEGORIES.map((c) => c.toLowerCase())
+function readCategoryList(
+  raw: unknown,
+  defaults: readonly string[],
+  isLegacy: boolean
+): string[] {
+  if (!Array.isArray(raw) || (isLegacy && raw.length === 0)) {
+    return [...defaults];
+  }
+  return normalizeCategoryList(
+    raw.map((c: unknown) =>
+      typeof c === 'string' && c.trim() ? normalizeEntryCategory(c, isLegacy) : c
+    )
   );
-  for (const item of list) {
-    const normalized = normalizeCategoryName(item);
-    if (
-      !normalized ||
-      lowerSet.has(normalized.toLowerCase()) ||
-      incomeLowerSet.has(normalized.toLowerCase())
-    ) {
-      continue;
-    }
-    result.push(normalized);
-    lowerSet.add(normalized.toLowerCase());
-  }
-  for (const required of FIXED_EXPENSE_CATEGORIES) {
-    if (!lowerSet.has(required.toLowerCase())) {
-      result.push(required);
-      lowerSet.add(required.toLowerCase());
-    }
-  }
-  return result;
 }
 
-function normalizeIncomeCategories(list: unknown): string[] {
-  if (!Array.isArray(list)) return [...FIXED_INCOME_CATEGORIES];
-  const result: string[] = [];
-  const lowerSet = new Set<string>();
-  for (const item of list) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (!trimmed || lowerSet.has(trimmed.toLowerCase())) continue;
-    result.push(trimmed);
-    lowerSet.add(trimmed.toLowerCase());
-  }
-  return result.length > 0 ? result : [...FIXED_INCOME_CATEGORIES];
-}
-
-/** Income categories offered in forms (stored list, falling back to the fixed defaults). */
+/** Income categories offered in forms. */
 export function getIncomeCategories(categories: {
   income?: readonly string[];
 }): string[] {
   return categories.income && categories.income.length > 0
     ? [...categories.income]
-    : [...FIXED_INCOME_CATEGORIES];
+    : [PROTECTED_CATEGORY];
 }
 
 export function createInitialDatabase(): BudgetDatabase {
@@ -122,6 +110,7 @@ export function createInitialDatabase(): BudgetDatabase {
     },
     transactions: [],
     recurringItems: [],
+    categorySeed: CURRENT_CATEGORY_SEED,
   };
 }
 
@@ -260,6 +249,18 @@ export interface StorageInitResult {
   backend: StorageBackend;
   /** true, wenn alte localStorage-Daten in diesem Start nach IndexedDB übernommen wurden. */
   migrated: boolean;
+  /**
+   * true, wenn beim Laden einmalig Standard-Kategorien ergänzt wurden und der
+   * Bestand deshalb zurückgeschrieben werden muss.
+   */
+  needsSave: boolean;
+}
+
+function needsCategorySeed(raw: unknown): boolean {
+  return (
+    readCategorySeed(raw) < CURRENT_CATEGORY_SEED &&
+    validateAndNormalizeDatabase(raw) !== null
+  );
 }
 
 function sameStoredValue(a: unknown, b: unknown): boolean {
@@ -362,6 +363,7 @@ async function loadFromIndexedDb(): Promise<StorageInitResult> {
     db: withAvatars(base, normalizeAvatarMap(storedAvatars)),
     backend: 'indexeddb',
     migrated: lsKeysToRemove.length > 0,
+    needsSave: needsCategorySeed(storedBudget),
   };
 }
 
@@ -380,7 +382,20 @@ export async function initStorage(): Promise<StorageInitResult> {
     // IndexedDB unbrauchbar oder Migration nicht verifiziert → Fallback
   }
   activeBackend = 'localstorage';
-  return { db: loadDatabase(), backend: 'localstorage', migrated: false };
+  let needsSave = false;
+  try {
+    needsSave = needsCategorySeed(
+      JSON.parse(readLocalStorage(STORAGE_KEY) ?? 'null') as unknown
+    );
+  } catch {
+    // unlesbar: nichts überschreiben
+  }
+  return {
+    db: loadDatabase(),
+    backend: 'localstorage',
+    migrated: false,
+    needsSave,
+  };
 }
 
 async function writeToActiveBackend(payload: BudgetDatabase): Promise<void> {
@@ -401,6 +416,13 @@ async function readBudgetFromActiveBackend(): Promise<unknown> {
   }
   const raw = localStorage.getItem(STORAGE_KEY);
   return raw ? (JSON.parse(raw) as unknown) : undefined;
+}
+
+/** Zeitstempel des aktuell gespeicherten Bestands; undefined, wenn keiner vorliegt. */
+export async function readStoredUpdatedAt(): Promise<string | undefined> {
+  const raw = await readBudgetFromActiveBackend();
+  const updatedAt = (raw as { updatedAt?: unknown } | null | undefined)?.updatedAt;
+  return typeof updatedAt === 'string' ? updatedAt : undefined;
 }
 
 /**
@@ -546,6 +568,9 @@ export function validateAndNormalizeDatabase(
     return null;
   }
 
+  const categorySeed = readCategorySeed(obj);
+  const isLegacy = categorySeed < 1;
+
   // Parse custom profile IDs, names, and avatar images dynamically
   const profiles: UserProfile[] = [];
   const seenProfileIds = new Set<string>();
@@ -601,7 +626,7 @@ export function validateAndNormalizeDatabase(
       type: t.type,
       amount: Math.round(t.amount * 100) / 100,
       date: t.date,
-      category: normalizeCategoryName(t.category),
+      category: normalizeEntryCategory(t.category, isLegacy),
       note: typeof t.note === 'string' ? t.note : '',
       createdAt:
         typeof t.createdAt === 'string' ? t.createdAt : new Date().toISOString(),
@@ -637,7 +662,7 @@ export function validateAndNormalizeDatabase(
       type: r.type,
       title: r.title,
       amount: Math.round(r.amount * 100) / 100,
-      category: normalizeCategoryName(r.category),
+      category: normalizeEntryCategory(r.category, isLegacy),
       dayOfMonth: Math.max(1, Math.min(31, Math.round(r.dayOfMonth))),
       startMonth: r.startMonth,
       endMonth:
@@ -652,14 +677,20 @@ export function validateAndNormalizeDatabase(
   }
 
   const rawCats = obj.categories as Record<string, unknown> | undefined;
-  const rawExpenseCats = Array.isArray(rawCats?.expense)
-    ? rawCats.expense.filter((c): c is string => typeof c === 'string' && c.trim() !== '')
-    : [...DEFAULT_CATEGORIES.expense];
-
-  const expenseCats = ensureExpenseCategories(
-    rawExpenseCats.length > 0 ? rawExpenseCats : [...DEFAULT_CATEGORIES.expense]
+  let expenseCats = readCategoryList(
+    rawCats?.expense,
+    DEFAULT_CATEGORIES.expense,
+    isLegacy
   );
-  const incomeCats = normalizeIncomeCategories(rawCats?.income);
+  const incomeCats = readCategoryList(
+    rawCats?.income,
+    DEFAULT_CATEGORIES.income,
+    isLegacy
+  );
+  if (isLegacy) {
+    // Einmalig: neue Standard-Kategorien ergänzen
+    expenseCats = appendCategories(expenseCats, SEED_1_EXPENSE_CATEGORIES);
+  }
 
   return {
     version: 1,
@@ -674,6 +705,7 @@ export function validateAndNormalizeDatabase(
     },
     transactions,
     recurringItems,
+    categorySeed: Math.max(categorySeed, CURRENT_CATEGORY_SEED),
   };
 }
 
@@ -723,6 +755,7 @@ export function exportDatabaseToJson(db: BudgetDatabase): string {
     categories: exportDb.categories,
     transactions: exportDb.transactions,
     recurringItems: exportDb.recurringItems,
+    categorySeed: exportDb.categorySeed,
     salden: {
       profile: profileSalden,
       gemeinsam: buildScopeBalance('joint'),
@@ -856,7 +889,7 @@ export function buildSampleDatabase(existingProfiles?: UserProfile[]): BudgetDat
   const transactions: Transaction[] = [];
   const sampleExpensesP1 = [
     { day: 4, amount: 84.3, category: 'Lebensmittel', note: 'Wocheneinkauf Biomarkt' },
-    { day: 9, amount: 46.8, category: 'Freizeit & Kultur', note: 'Kino & Abendessen' },
+    { day: 9, amount: 46.8, category: 'Freizeit', note: 'Kino & Abendessen' },
     { day: 14, amount: 62.15, category: 'Lebensmittel', note: 'Supermarkt & Bäcker' },
     { day: 19, amount: 39.9, category: 'Mobilität', note: 'Fahrrad-Inspektion' },
     { day: 24, amount: 91.4, category: 'Lebensmittel', note: 'Vorratseinkauf' },
@@ -866,7 +899,7 @@ export function buildSampleDatabase(existingProfiles?: UserProfile[]): BudgetDat
     { day: 8, amount: 54.0, category: 'Gesundheit', note: 'Apotheke' },
     { day: 13, amount: 112.0, category: 'Kleidung', note: 'Winterjacke' },
     { day: 18, amount: 68.4, category: 'Lebensmittel', note: 'Einkauf Drogerie & Food' },
-    { day: 23, amount: 48.2, category: 'Freizeit & Kultur', note: 'Buchhandlung & Kaffee' },
+    { day: 23, amount: 48.2, category: 'Freizeit', note: 'Buchhandlung & Kaffee' },
   ];
 
   for (let m = 0; m <= currentMonthIdx; m++) {
@@ -951,5 +984,6 @@ export function buildSampleDatabase(existingProfiles?: UserProfile[]): BudgetDat
     },
     transactions,
     recurringItems,
+    categorySeed: CURRENT_CATEGORY_SEED,
   };
 }

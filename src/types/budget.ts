@@ -2,7 +2,7 @@ export type EntryType = 'expense' | 'income';
 
 export type ActiveScope = string | 'joint';
 
-export type ViewMode = 'dashboard' | 'recurring' | 'annual' | 'search' | 'backup';
+export type ViewMode = 'dashboard' | 'recurring' | 'annual' | 'search' | 'categories' | 'backup';
 
 export type SearchPeriod =
   | { kind: 'all' }
@@ -65,6 +65,12 @@ export interface BudgetDatabase {
   categories: CategoryConfig;
   transactions: Transaction[];
   recurringItems: RecurringItem[];
+  /**
+   * Stand der einmalig ergänzten Standard-Kategorien (siehe utils/categories).
+   * Fehlt bei älteren Datenbeständen; verhindert, dass entfernte Kategorien
+   * beim nächsten Laden zurückkehren.
+   */
+  categorySeed?: number;
 }
 
 export interface LedgerEntry {

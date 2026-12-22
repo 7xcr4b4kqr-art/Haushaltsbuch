@@ -7,6 +7,7 @@ import {
   RecurringItem,
 } from '../types/budget';
 import { isRecurringApplicableInMonth } from '../utils/calculations';
+import { PROTECTED_CATEGORY, getCategoryOptions } from '../utils/categories';
 import { formatCurrency, getCurrentYearMonth } from '../utils/format';
 import { getIncomeCategories } from '../utils/storage';
 
@@ -37,7 +38,7 @@ export const RecurringManager: React.FC<RecurringManagerProps> = ({
   const [title, setTitle] = useState<string>('');
   const [amountRaw, setAmountRaw] = useState<string>('');
   const [category, setCategory] = useState<string>(
-    db.categories.expense[0] ?? 'Wohnen & Miete'
+    db.categories.expense[0] ?? PROTECTED_CATEGORY
   );
   const [dayOfMonth, setDayOfMonth] = useState<number>(1);
   const [startMonth, setStartMonth] = useState<string>(
@@ -93,7 +94,7 @@ export const RecurringManager: React.FC<RecurringManagerProps> = ({
     setProfileId(defaultProfileId);
     setTitle('');
     setAmountRaw('');
-    setCategory(db.categories.expense[0] ?? 'Wohnen & Miete');
+    setCategory(db.categories.expense[0] ?? PROTECTED_CATEGORY);
     setDayOfMonth(1);
     setStartMonth(getCurrentYearMonth().slice(0, 4) + '-01');
     setEndMonth('');
@@ -107,18 +108,7 @@ export const RecurringManager: React.FC<RecurringManagerProps> = ({
     setProfileId(item.profileId);
     setTitle(item.title);
     setAmountRaw(item.amount.toFixed(2).replace('.', ','));
-    if (item.type === 'income') {
-      const incomeList = getIncomeCategories(db.categories);
-      setCategory(
-        incomeList.includes(item.category) ? item.category : incomeList[0] ?? ''
-      );
-    } else {
-      setCategory(
-        db.categories.expense.includes(item.category)
-          ? item.category
-          : db.categories.expense[0] ?? ''
-      );
-    }
+    setCategory(item.category);
     setDayOfMonth(item.dayOfMonth);
     setStartMonth(item.startMonth);
     setEndMonth(item.endMonth ?? '');
@@ -126,14 +116,31 @@ export const RecurringManager: React.FC<RecurringManagerProps> = ({
     setError(null);
   };
 
+  // Kategorie des bearbeiteten Fixpostens, auch wenn sie nicht mehr gelistet ist
+  const editingItem = editingId
+    ? db.recurringItems.find((r) => r.id === editingId)
+    : undefined;
+  const optionsFor = (t: EntryType): string[] =>
+    getCategoryOptions(
+      t === 'expense' ? db.categories.expense : getIncomeCategories(db.categories),
+      editingItem?.type === t ? editingItem.category : undefined
+    );
+  const availableCategories = optionsFor(type);
+  // Entspricht immer dem, was das Auswahlfeld anzeigt
+  const selectedCategory = availableCategories.includes(category)
+    ? category
+    : availableCategories[0] ?? PROTECTED_CATEGORY;
+
   const handleTypeSwitch = (nextType: EntryType) => {
+    if (nextType === type) return;
     setType(nextType);
-    const list: string[] =
-      nextType === 'expense'
-        ? db.categories.expense
-        : getIncomeCategories(db.categories);
-    if (!list.includes(category)) {
-      setCategory(list[0] ?? '');
+    if (editingItem?.type === nextType) {
+      setCategory(editingItem.category);
+      return;
+    }
+    const options = optionsFor(nextType);
+    if (!options.includes(category)) {
+      setCategory(options[0] ?? PROTECTED_CATEGORY);
     }
   };
 
@@ -161,30 +168,23 @@ export const RecurringManager: React.FC<RecurringManagerProps> = ({
       return;
     }
 
-    const existing = editingId
-      ? db.recurringItems.find((r) => r.id === editingId)
-      : undefined;
-
     onSaveRecurring(
       {
         profileId: scope === 'joint' || editingId ? profileId : scope,
         type,
         title: title.trim(),
         amount: Math.round(parsedAmount * 100) / 100,
-        category,
+        category: selectedCategory,
         dayOfMonth: Math.max(1, Math.min(31, Number(dayOfMonth) || 1)),
         startMonth,
         endMonth: endMonth ? endMonth : undefined,
-        active: existing ? existing.active : true,
+        active: editingItem ? editingItem.active : true,
         note: note.trim(),
       },
       editingId ?? undefined
     );
     resetForm();
   };
-
-  const availableCategories: string[] =
-    type === 'expense' ? db.categories.expense : getIncomeCategories(db.categories);
 
   return (
     <div className="space-y-6">
@@ -326,7 +326,7 @@ export const RecurringManager: React.FC<RecurringManagerProps> = ({
                   Kategorie
                 </label>
                 <select
-                  value={category}
+                  value={selectedCategory}
                   onChange={(e) => setCategory(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-white border border-[#DFD7C8] rounded-xl text-[#3D322C] focus:outline-none focus:border-[#3D322C]"
                 >

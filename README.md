@@ -37,6 +37,7 @@ Bei Finanzdaten steht die Privatsphäre an erster Stelle. Diese Anwendung basier
   * Dynamische Farbkodierung: **Grün** bei Überschuss (Einnahmen > Ausgaben), **Rot** bei Unterdeckung (Ausgaben > Einnahmen).
 * **Kategorisierung & Festposten:**
   * Dynamische Trennung von Ausgaben (z. B. Essen, Mobilität, Freizeit) und Einnahmen (z. B. Gehalt, Erstattungen, Dividenden).
+  * Eigene Ansicht **„Kategorien“** für Ausgaben und Einnahmen: hinzufügen, umbenennen, zusammenführen und entfernen; vorhandene Buchungen und Fixposten ziehen dabei mit um. Nur „Sonstiges“ ist fest.
   * Verwaltung von wiederkehrenden Fixkosten mit optionalem Enddatum.
 * **Vollständig Responsive UI:** Perfekt optimiert für Desktop-Browser, Tablets und Smartphones.
 * **Money-Control-Import:**
@@ -44,6 +45,11 @@ Bei Finanzdaten steht die Privatsphäre an erster Stelle. Diese Anwendung basier
   * Du wählst das Zielprofil: Nur dieses Profil wird überschrieben, andere Profile bleiben unverändert. Vor dem Überschreiben zeigt Dir eine Rückfrage genau, was ersetzt wird.
   * Umbuchungen zwischen Konten werden übersprungen, neue Kategorien werden ergänzt; Personen aus der Datei lassen sich gleichnamigen Profilen zuordnen.
   * Die Datei wird ausschließlich in Deinem Browser gelesen, nichts wird übertragen.
+* **Automatische Sicherung (Chrome/Edge am Mac und PC):**
+  * Ist ein Ordner verknüpft, sichert die App wenige Sekunden nach jeder Änderung selbst in die Datei `vto-haushaltsuebersicht.json`; der Stand steht in der Seitenleiste und auf der Startseite, dort lässt sie sich auch ausschalten.
+  * Liegt im Ordner ein anderer oder unlesbarer Stand (z. B. von einem anderen Gerät), wird nichts überschrieben: Du entscheidest zwischen „Datei laden“ und „Datei überschreiben“. Geladen wird nie automatisch.
+  * Einmal pro Tag und vor jedem bewussten Überschreiben wird die bisherige Datei als `vto-haushaltsuebersicht-vorher.json` aufgehoben.
+  * Auf iPhone, iPad und in Safari sicherst Du weiterhin über „Daten sichern“.
 * **Suche & Auswertung:**
   * Eigene Ansicht, die alle Monate und Jahre durchsucht – mit Filtern für Suchbegriff, Kategorie, Zeitraum und Art.
   * Summenzeile mit Treffern, Einnahmen, Ausgaben und Saldo sowie die gewohnte Buchungsliste.
@@ -73,6 +79,8 @@ Hinweis: Node.js 20.19 oder neuer erforderlich.
 
 ## 🗓️ Änderungen
 
+* **22.12.2026** – Automatische Sicherung in den verknüpften Ordner (Chrome/Edge am Computer) mit Schutz vor Überschreiben neuerer Stände und täglicher Vorversion.
+* **22.12.2026** – Eigene Ansicht „Kategorien“: hinzufügen, umbenennen und entfernen mit Verschieben der Buchungen; neue Standard-Kategorien Geschenke, Arbeit, Drogerie, Friseur, Katze und Garten.
 * **26.11.2026** – Speicher auf IndexedDB umgestellt: große Datenbestände (z. B. aus dem Money-Control-Import) funktionieren jetzt auch auf iPhone und iPad; vorhandene Daten werden automatisch übernommen.
 * **25.11.2026** – Ausgaben-Beträge werden in den Buchungslisten rot dargestellt, Einnahmen grün.
 * **25.11.2026** – Neue Ansicht „Suche & Auswertung“ mit Klick auf Kategorien im Jahresabschluss.

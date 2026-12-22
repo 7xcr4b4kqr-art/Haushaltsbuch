@@ -6,43 +6,44 @@ import {
   FileJson,
   FolderOpen,
   Pencil,
-  Plus,
   RotateCcw,
+  Tags,
   Trash2,
   Unlink,
   Upload,
   X,
 } from 'lucide-react';
-import { BudgetDatabase, EntryType } from '../types/budget';
+import { BudgetDatabase } from '../types/budget';
 import { resizeAvatarImage } from '../utils/avatar';
 import { formatDateTimeDE } from '../utils/format';
 import {
   DirectLoadResult,
   DirectSaveResult,
   PCLOUD_FILENAME,
+  fingerprintFile,
   isFileSystemAccessSupported,
   triggerClassicJsonDownload,
 } from '../utils/pcloudSync';
-import {
-  FIXED_EXPENSE_CATEGORIES,
-  getIncomeCategories,
-  validateAndNormalizeDatabase,
-} from '../utils/storage';
+import { validateAndNormalizeDatabase } from '../utils/storage';
 import { ProfileAvatar } from './ProfileAvatar';
 
 interface BackupAndProfilesProps {
   db: BudgetDatabase;
   pcloudFolderName: string | null;
+  /** Status und Schalter der automatischen Sicherung (nur mit verknüpftem Ordner). */
+  folderBackupPanel: React.ReactNode;
   onConnectFolder: () => Promise<{ connected: boolean; message?: string }>;
   onDisconnectFolder: () => Promise<void>;
   onDirectSave: () => Promise<DirectSaveResult | { status: 'downloaded' }>;
   onDirectLoad: () => Promise<DirectLoadResult | { status: 'no-folder' }>;
   onUpdateProfileName: (profileId: string, nextName: string) => void;
   onUpdateProfileAvatar: (profileId: string, avatarUrl?: string) => void;
-  onAddCategory: (type: EntryType, name: string) => void;
-  onRemoveCategory: (type: EntryType, name: string) => void;
+  onOpenCategories: () => void;
   /** Liefert false, wenn der Bestand nicht im Browser gespeichert werden konnte. */
-  onImportDatabase: (nextDb: BudgetDatabase) => Promise<boolean>;
+  onImportDatabase: (
+    nextDb: BudgetDatabase,
+    fileHash?: string
+  ) => Promise<boolean>;
   onLoadSampleData: () => void;
   onResetDatabase: () => void;
 }
@@ -50,14 +51,14 @@ interface BackupAndProfilesProps {
 export const BackupAndProfiles: React.FC<BackupAndProfilesProps> = ({
   db,
   pcloudFolderName,
+  folderBackupPanel,
   onConnectFolder,
   onDisconnectFolder,
   onDirectSave,
   onDirectLoad,
   onUpdateProfileName,
   onUpdateProfileAvatar,
-  onAddCategory,
-  onRemoveCategory,
+  onOpenCategories,
   onImportDatabase,
   onLoadSampleData,
   onResetDatabase,
@@ -67,12 +68,14 @@ export const BackupAndProfiles: React.FC<BackupAndProfilesProps> = ({
 
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
   const [draftProfileName, setDraftProfileName] = useState<string>('');
-  const [newExpenseCat, setNewExpenseCat] = useState<string>('');
   const [avatarError, setAvatarError] = useState<string | null>(null);
 
   const [pendingImportDb, setPendingImportDb] = useState<BudgetDatabase | null>(
     null
   );
+  const [pendingImportHash, setPendingImportHash] = useState<
+    string | undefined
+  >(undefined);
   const [importFileName, setImportFileName] = useState<string>('');
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
@@ -128,6 +131,7 @@ export const BackupAndProfiles: React.FC<BackupAndProfilesProps> = ({
     const res = await onDirectLoad();
     if (res.status === 'loaded') {
       setImportFileName(`${res.folderName}/${res.fileName}`);
+      setPendingImportHash(res.fileHash);
       setPendingImportDb(res.db);
     } else if (res.status === 'not-found') {
       setImportError(
@@ -162,6 +166,7 @@ export const BackupAndProfiles: React.FC<BackupAndProfilesProps> = ({
         return;
       }
       setImportFileName(file.name);
+      setPendingImportHash(await fingerprintFile(file));
       setPendingImportDb(validated);
     } catch {
       setImportError('Die JSON-Datei ist beschädigt oder nicht lesbar.');
@@ -180,7 +185,10 @@ export const BackupAndProfiles: React.FC<BackupAndProfilesProps> = ({
 
   const handleConfirmImport = async () => {
     if (!pendingImportDb) return;
-    const persisted = await onImportDatabase(pendingImportDb);
+    const persisted = await onImportDatabase(
+      pendingImportDb,
+      pendingImportHash
+    );
     setPendingImportDb(null);
     setImportFileName('');
     if (!persisted) {
@@ -233,7 +241,8 @@ export const BackupAndProfiles: React.FC<BackupAndProfilesProps> = ({
               <span className="font-mono text-xs text-[#3D322C]">
                 {PCLOUD_FILENAME}
               </span>{' '}
-              dort direkt und ohne Download-Dialog aktualisiert.
+              dort direkt und ohne Download-Dialog aktualisiert. Die automatische
+              Sicherung übernimmt das auf Wunsch nach jeder Änderung.
             </p>
           </div>
 
@@ -297,6 +306,12 @@ export const BackupAndProfiles: React.FC<BackupAndProfilesProps> = ({
             </span>
           </div>
         </div>
+
+        {folderBackupPanel && (
+          <div className="mt-3 p-4 rounded-xl bg-[#F5F2EB]/70 border border-[#E5DFD3]">
+            {folderBackupPanel}
+          </div>
+        )}
 
         {folderFeedback && (
           <p className="mt-3 text-xs font-medium text-[#2A6F4E]">
@@ -475,7 +490,7 @@ export const BackupAndProfiles: React.FC<BackupAndProfilesProps> = ({
         </div>
       </section>
 
-      {/* Editable Profiles with Avatar Management & Categories */}
+      {/* Editable Profiles with Avatar Management */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <section className="lg:col-span-5 bg-[#FCFBF8] border border-[#E5DFD3] rounded-2xl shadow-sm p-6">
           <h3 className="font-display text-base font-semibold text-[#3D322C]">
@@ -692,89 +707,23 @@ export const BackupAndProfiles: React.FC<BackupAndProfilesProps> = ({
           </div>
         </section>
 
-        {/* Categories */}
-        <section className="lg:col-span-7 bg-[#FCFBF8] border border-[#E5DFD3] rounded-2xl shadow-sm p-6">
+        {/* Verweis auf die eigene Kategorien-Ansicht */}
+        <section className="lg:col-span-7 self-start bg-[#FCFBF8] border border-[#E5DFD3] rounded-2xl shadow-sm p-6">
           <h3 className="font-display text-base font-semibold text-[#3D322C]">
-            Kategorien verwalten
+            Kategorien
           </h3>
-          <p className="text-xs text-[#6E6056] mt-1">
-            Eigene Kategorien stehen für alle Profile in der Erfassung zur
-            Verfügung.
+          <p className="text-xs text-[#6E6056] mt-1 leading-relaxed">
+            Kategorien hinzufügen, umbenennen und entfernen Sie in der eigenen
+            Ansicht „Kategorien“.
           </p>
-
-          <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-6">
-            <div>
-              <h4 className="text-xs font-semibold text-[#4A3B32] mb-2.5">
-                Ausgaben-Kategorien
-              </h4>
-              <div className="flex gap-2 mb-3">
-                <input
-                  type="text"
-                  placeholder="Neue Kategorie..."
-                  value={newExpenseCat}
-                  onChange={(e) => setNewExpenseCat(e.target.value)}
-                  className="flex-1 px-3 py-1.5 text-sm bg-white border border-[#DFD7C8] rounded-xl text-[#3D322C] focus:outline-none focus:border-[#3D322C]"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (newExpenseCat.trim()) {
-                      onAddCategory('expense', newExpenseCat.trim());
-                      setNewExpenseCat('');
-                    }
-                  }}
-                  className="p-2 bg-[#3D322C] text-[#FCFBF8] rounded-xl hover:bg-[#2E2520] transition-colors"
-                  aria-label="Ausgaben-Kategorie hinzufügen"
-                >
-                  <Plus className="w-4 h-4" />
-                </button>
-              </div>
-              <ul className="divide-y divide-[#F0ECE2] border border-[#E5DFD3] rounded-xl overflow-hidden bg-white">
-                {db.categories.expense.map((cat) => {
-                  const isFixed = (
-                    FIXED_EXPENSE_CATEGORIES as readonly string[]
-                  ).includes(cat);
-                  return (
-                    <li
-                      key={cat}
-                      className="flex items-center justify-between px-3 py-2 text-xs text-[#3D322C]"
-                    >
-                      <span>{cat}</span>
-                      {db.categories.expense.length > 1 && !isFixed && (
-                        <button
-                          type="button"
-                          onClick={() => onRemoveCategory('expense', cat)}
-                          className="text-[#8C7D72] hover:text-[#B43C2E] p-0.5"
-                          aria-label={`${cat} entfernen`}
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-
-            <div>
-              <h4 className="text-xs font-semibold text-[#4A3B32] mb-1">
-                Einnahmen-Kategorien
-              </h4>
-              <p className="text-[11px] text-[#8C7D72] mb-3">
-                Kategorien für Einnahmen
-              </p>
-              <ul className="divide-y divide-[#F0ECE2] border border-[#E5DFD3] rounded-xl overflow-hidden bg-white">
-                {getIncomeCategories(db.categories).map((cat) => (
-                  <li
-                    key={cat}
-                    className="flex items-center justify-between px-3 py-2 text-xs text-[#3D322C]"
-                  >
-                    <span>{cat}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </div>
+          <button
+            type="button"
+            onClick={onOpenCategories}
+            className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-[#3D322C] bg-white border border-[#D4CCB9] rounded-xl hover:border-[#3D322C] transition-colors"
+          >
+            <Tags className="w-3.5 h-3.5" />
+            Kategorien öffnen
+          </button>
         </section>
       </div>
     </div>

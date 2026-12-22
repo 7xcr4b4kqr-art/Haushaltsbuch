@@ -19,6 +19,7 @@ import {
   DirectLoadResult,
   DirectSaveResult,
   PCLOUD_FILENAME,
+  fingerprintFile,
   isFileSystemAccessSupported,
 } from '../utils/pcloudSync';
 import { validateAndNormalizeDatabase } from '../utils/storage';
@@ -44,9 +45,14 @@ export type MoneyControlImportOutcome =
 interface ProfileSelectorScreenProps {
   db: BudgetDatabase;
   pcloudFolderName: string | null;
+  /** Status und Schalter der automatischen Sicherung (nur mit verknüpftem Ordner). */
+  folderBackupPanel: React.ReactNode;
   onSelectScope: (scope: ActiveScope) => void;
   /** Liefert false, wenn der Bestand nicht im Browser gespeichert werden konnte. */
-  onImportDatabase: (nextDb: BudgetDatabase) => Promise<boolean>;
+  onImportDatabase: (
+    nextDb: BudgetDatabase,
+    fileHash?: string
+  ) => Promise<boolean>;
   onImportMoneyControl: (
     nextDb: BudgetDatabase
   ) => Promise<MoneyControlImportOutcome>;
@@ -61,6 +67,7 @@ interface ProfileSelectorScreenProps {
 export const ProfileSelectorScreen: React.FC<ProfileSelectorScreenProps> = ({
   db,
   pcloudFolderName,
+  folderBackupPanel,
   onSelectScope,
   onImportDatabase,
   onImportMoneyControl,
@@ -130,7 +137,7 @@ export const ProfileSelectorScreen: React.FC<ProfileSelectorScreenProps> = ({
     if (pcloudFolderName) {
       const res = await onDirectLoad();
       if (res.status === 'loaded') {
-        const persisted = await onImportDatabase(res.db);
+        const persisted = await onImportDatabase(res.db, res.fileHash);
         if (!persisted) {
           setImportError(IMPORT_NOT_PERSISTED_MESSAGE);
           return;
@@ -269,7 +276,10 @@ export const ProfileSelectorScreen: React.FC<ProfileSelectorScreenProps> = ({
         );
         return;
       }
-      const persisted = await onImportDatabase(validated);
+      const persisted = await onImportDatabase(
+        validated,
+        await fingerprintFile(file)
+      );
       if (!persisted) {
         setImportError(IMPORT_NOT_PERSISTED_MESSAGE);
         return;
@@ -484,6 +494,9 @@ export const ProfileSelectorScreen: React.FC<ProfileSelectorScreenProps> = ({
               </span>{' '}
               · Datei: <span className="font-mono">{PCLOUD_FILENAME}</span>
             </div>
+          )}
+          {folderBackupPanel && (
+            <div className="max-w-md">{folderBackupPanel}</div>
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-4">
